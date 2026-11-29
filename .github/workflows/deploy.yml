@@ -54,6 +54,52 @@ jobs:
           file.copy(latest, "build_app/app.R", overwrite = TRUE)
           shinylive::export("build_app", "site")
 
+      - name: Patch Shinylive build for offline PWA
+        shell: Rscript {0}
+        run: |
+          # 1. Generate 192x192 and 512x512 PWA icons
+          for (sz in c(192, 512)) {
+            png(
+              filename = sprintf("site/icon-%d.png", sz),
+              width = sz, height = sz, units = "px", res = sz / 2,
+              type = if (capabilities("cairo")) "cairo" else getOption("bitmapType")
+            )
+            par(mar = c(0, 0, 0, 0), bg = "#0d6efd")
+            plot.new()
+            text(0.5, 0.5, "LTAT", col = "#ffffff", font = 2, cex = 2.8, family = "sans")
+            dev.off()
+          }
+
+          # 2. Copy manifest.json into site/
+          stopifnot(file.copy("manifest.json", "site/manifest.json", overwrite = TRUE))
+
+          # 3. Link manifest, theme color, and icon in site/index.html
+          html <- paste(readLines("site/index.html", warn = FALSE), collapse = "\n")
+          pwa_tags <- paste(
+            '  <link rel="manifest" href="./manifest.json">',
+            '  <meta name="theme-color" content="#0d6efd">',
+            '  <link rel="icon" type="image/png" href="./icon-192.png">',
+            "</head>",
+            sep = "\n"
+          )
+          stopifnot(grepl("</head>", html, fixed = TRUE))
+          html <- sub("</head>", pwa_tags, html, fixed = TRUE)
+          writeLines(html, "site/index.html")
+
+          # 4. Generate precache-manifest.json listing all static files in site/
+          all_files <- list.files("site", recursive = TRUE, all.files = FALSE)
+          all_files <- all_files[all_files != "shinylive-sw.js"]
+          urls <- c("./", paste0("./", all_files))
+          jsonlite::write_json(urls, "site/precache-manifest.json", auto_unbox = TRUE, pretty = TRUE)
+
+          # 5. Append offline-sw-patch.js and commit SHA onto site/shinylive-sw.js
+          sw_base <- readLines("site/shinylive-sw.js", warn = FALSE)
+          sw_patch <- readLines("offline-sw-patch.js", warn = FALSE)
+          build_stamp <- sprintf("// Build: %s", Sys.getenv("GITHUB_SHA"))
+          writeLines(c(sw_base, "", sw_patch, "", build_stamp), "site/shinylive-sw.js")
+
+          message("PWA patch applied successfully (", length(urls), " URLs in precache manifest).")
+
       - name: Setup Pages
         uses: actions/configure-pages@v5
 
