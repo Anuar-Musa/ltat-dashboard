@@ -52,6 +52,16 @@ jobs:
           message("Selected latest script: ", latest)
           dir.create("build_app", showWarnings = FALSE)
           file.copy(latest, "build_app/app.R", overwrite = TRUE)
+
+          # Point SheetJS to local same-origin bundle (avoids CORP blocks & works offline)
+          app_code <- readLines("build_app/app.R", warn = FALSE)
+          app_code <- gsub(
+            "https://cdn\\.sheetjs\\.com/xlsx-[0-9A-Za-z._-]+/package/dist/xlsx\\.full\\.min\\.js",
+            "../xlsx.full.min.js",
+            app_code
+          )
+          writeLines(app_code, "build_app/app.R")
+
           shinylive::export("build_app", "site")
 
       - name: Patch Shinylive build for offline PWA
@@ -69,6 +79,18 @@ jobs:
             text(0.5, 0.5, "LTAT", col = "#ffffff", font = 2, cex = 2.8, family = "sans")
             dev.off()
           }
+
+          # 1b. Bundle SheetJS locally into site/ so it is same-origin and auto-precached
+          download.file(
+            url = "https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js",
+            destfile = "site/xlsx.full.min.js",
+            mode = "wb",
+            quiet = TRUE
+          )
+          stopifnot(
+            "Failed to download xlsx.full.min.js" =
+              file.exists("site/xlsx.full.min.js") && file.info("site/xlsx.full.min.js")$size > 100000
+          )
 
           # 2. Copy manifest.json into site/
           stopifnot(file.copy("manifest.json", "site/manifest.json", overwrite = TRUE))
@@ -112,11 +134,26 @@ jobs:
           urls <- c("./", paste0("./", all_files))
           jsonlite::write_json(urls, "site/precache-manifest.json", auto_unbox = TRUE, pretty = TRUE)
 
-          # 5. Append offline-sw-patch.js and commit SHA onto site/shinylive-sw.js
+          # 5. Prepend DevTools only-if-cached guard and append offline-sw-patch.js + commit SHA
+          sw_guard <- c(
+            "// Guard Shinylive built-in fetch listener against Chrome DevTools only-if-cached quirk",
+            "(() => {",
+            "  const _add = self.addEventListener.bind(self);",
+            "  self.addEventListener = function(type, listener, options) {",
+            "    if (type === 'fetch' && typeof listener === 'function') {",
+            "      return _add(type, function(event) {",
+            "        if (event.request.cache === 'only-if-cached' && event.request.mode !== 'same-origin') return;",
+            "        return listener.call(this, event);",
+            "      }, options);",
+            "    }",
+            "    return _add(type, listener, options);",
+            "  };",
+            "})();"
+          )
           sw_base <- readLines("site/shinylive-sw.js", warn = FALSE)
           sw_patch <- readLines("offline-sw-patch.js", warn = FALSE)
           build_stamp <- sprintf("// Build: %s", Sys.getenv("GITHUB_SHA"))
-          writeLines(c(sw_base, "", sw_patch, "", build_stamp), "site/shinylive-sw.js")
+          writeLines(c(sw_guard, "", sw_base, "", sw_patch, "", build_stamp), "site/shinylive-sw.js")
 
           message("PWA patch applied successfully (", length(urls), " URLs in precache manifest).")
 
