@@ -1,4 +1,4 @@
-// --- Offline PWA Cache Patch for Shinylive (v3: Instant Core + Reliable Background Sync) ---
+// --- Offline PWA Cache Patch for Shinylive (v3: Instant Core + External Assets) ---
 const OFFLINE_CACHE = "ltat-offline-v3";
 
 const CORE_SHELL = [
@@ -15,6 +15,8 @@ const CACHE_FIRST_HOSTS = new Set([
   "webr.r-wasm.org",
   "cdn.jsdelivr.net",
   "cdnjs.cloudflare.com",
+  "cdn.sheetjs.com",
+  "unpkg.com",
 ]);
 
 let precacheInFlight = null;
@@ -116,9 +118,14 @@ self.addEventListener("fetch", (event) => {
   }
 
   const isSameOrigin = url.origin === self.location.origin;
-  const isCacheFirstHost = CACHE_FIRST_HOSTS.has(url.hostname);
+  const isExternalAsset =
+    !isSameOrigin &&
+    (CACHE_FIRST_HOSTS.has(url.hostname) ||
+      event.request.destination === "script" ||
+      event.request.destination === "style" ||
+      event.request.destination === "font");
 
-  if (!isSameOrigin && !isCacheFirstHost) return;
+  if (!isSameOrigin && !isExternalAsset) return;
 
   // Keep the worker alive until background precaching finishes
   if (isSameOrigin && !precacheComplete) {
@@ -132,9 +139,11 @@ self.addEventListener("fetch", (event) => {
 
     const cache = await caches.open(OFFLINE_CACHE);
 
-    // Cache-first for large R-WASM packages and CDN libraries
-    if (isCacheFirstHost) {
-      const cached = await cache.match(event.request);
+    // Cache-first for R-WASM packages and external JS/CSS/font libraries (e.g., SheetJS)
+    if (isExternalAsset) {
+      const cached =
+        (await cache.match(event.request)) ||
+        (await cache.match(event.request.url));
       if (cached) return cached;
 
       try {
