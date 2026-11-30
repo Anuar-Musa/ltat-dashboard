@@ -1,5 +1,14 @@
-// --- Offline PWA Cache Patch for Shinylive (v2: Non-Blocking & Safe) ---
-const OFFLINE_CACHE = "ltat-offline-v2";
+// --- Offline PWA Cache Patch for Shinylive (v3: Instant Core + Reliable Background Sync) ---
+const OFFLINE_CACHE = "ltat-offline-v3";
+
+const CORE_SHELL = [
+  "./",
+  "./index.html",
+  "./manifest.json",
+  "./app.json",
+  "./icon-192.png",
+  "./icon-512.png",
+];
 
 const CACHE_FIRST_HOSTS = new Set([
   "repo.r-wasm.org",
@@ -8,7 +17,8 @@ const CACHE_FIRST_HOSTS = new Set([
   "cdnjs.cloudflare.com",
 ]);
 
-let precachePromise = null;
+let precacheInFlight = null;
+let precacheComplete = false;
 
 async function warmOfflineCache() {
   try {
@@ -17,38 +27,63 @@ async function warmOfflineCache() {
     if (!res.ok) return;
     const urls = await res.json();
 
+    let allOk = true;
     const BATCH_SIZE = 4;
     for (let i = 0; i < urls.length; i += BATCH_SIZE) {
       const batch = urls.slice(i, i + BATCH_SIZE);
-      await Promise.allSettled(
+      const results = await Promise.allSettled(
         batch.map(async (url) => {
           const existing = await cache.match(url, { ignoreSearch: true });
           if (existing) return;
           const fileRes = await fetch(url);
-          if (fileRes && fileRes.status === 200) {
-            await cache.put(url, fileRes).catch(() => {});
+          if (fileRes && fileRes.status === 200 && !fileRes.redirected) {
+            await cache.put(url, fileRes);
+          } else {
+            allOk = false;
           }
         })
       );
+      if (results.some((r) => r.status === "rejected")) {
+        allOk = false;
+      }
+    }
+
+    if (allOk) {
+      precacheComplete = true;
+      console.info(`[LTAT PWA] Offline cache ready (${urls.length} static files cached).`);
     }
   } catch (err) {
-    console.warn("[LTAT PWA] Background precache skipped:", err);
+    console.warn("[LTAT PWA] Background precache interrupted, will retry online:", err);
+  } finally {
+    precacheInFlight = null;
   }
 }
 
 function triggerBackgroundPrecache() {
-  if (!precachePromise) {
-    precachePromise = warmOfflineCache();
+  if (!precacheComplete && !precacheInFlight) {
+    precacheInFlight = warmOfflineCache();
   }
-  return precachePromise;
+  return precacheInFlight || Promise.resolve();
 }
 
-// Instant install so Shinylive gets its ServiceWorker controller immediately
-self.addEventListener("install", () => {
+// Cache only the tiny core shell (~30 KB) so install finishes in milliseconds
+self.addEventListener("install", (event) => {
   self.skipWaiting();
+  event.waitUntil(
+    caches.open(OFFLINE_CACHE).then((cache) =>
+      Promise.allSettled(
+        CORE_SHELL.map(async (url) => {
+          const res = await fetch(url, { cache: "reload" });
+          if (res && res.status === 200 && !res.redirected) {
+            await cache.put(url, res);
+          }
+        })
+      )
+    )
+  );
 });
 
-// Claim open tabs immediately and purge older cache versions
+// Claim open tabs immediately, remove older cache versions, and start background precache
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
@@ -59,6 +94,7 @@ self.addEventListener("activate", (event) => {
           .filter((key) => key.startsWith("ltat-offline-") && key !== OFFLINE_CACHE)
           .map((key) => caches.delete(key))
       );
+      triggerBackgroundPrecache();
     })()
   );
 });
@@ -84,8 +120,8 @@ self.addEventListener("fetch", (event) => {
 
   if (!isSameOrigin && !isCacheFirstHost) return;
 
-  // Quietly cache remaining static files in the background once online
-  if (isSameOrigin && !precachePromise) {
+  // Keep the worker alive until background precaching finishes
+  if (isSameOrigin && !precacheComplete) {
     event.waitUntil(triggerBackgroundPrecache());
   }
 
@@ -115,7 +151,7 @@ self.addEventListener("fetch", (event) => {
     // Network-first for same-origin app files so updates arrive automatically
     try {
       const netRes = await fetch(event.request);
-      if (netRes && netRes.status === 200) {
+      if (netRes && netRes.status === 200 && !netRes.redirected) {
         cache.put(event.request, netRes.clone()).catch(() => {});
       }
       return netRes;
@@ -124,7 +160,8 @@ self.addEventListener("fetch", (event) => {
       if (cached) return cached;
 
       if (event.request.mode === "navigate") {
-        const shell = (await cache.match("./")) || (await cache.match("./index.html"));
+        const shell =
+          (await cache.match("./index.html")) || (await cache.match("./"));
         if (shell) return shell;
       }
       return Response.error();
