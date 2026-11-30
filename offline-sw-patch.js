@@ -67,6 +67,11 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   if (event.request.headers.has("range")) return;
 
+  // Guard against Chromium DevTools quirk (only-if-cached + non-same-origin)
+  if (event.request.cache === "only-if-cached" && event.request.mode !== "same-origin") {
+    return;
+  }
+
   const url = new URL(event.request.url);
 
   // Leave Shinylive virtual app routes and SW update checks untouched
@@ -96,11 +101,15 @@ self.addEventListener("fetch", (event) => {
       const cached = await cache.match(event.request);
       if (cached) return cached;
 
-      const netRes = await fetch(event.request);
-      if (netRes && (netRes.status === 200 || netRes.type === "opaque")) {
-        cache.put(event.request, netRes.clone()).catch(() => {});
+      try {
+        const netRes = await fetch(event.request);
+        if (netRes && (netRes.status === 200 || netRes.type === "opaque")) {
+          cache.put(event.request, netRes.clone()).catch(() => {});
+        }
+        return netRes;
+      } catch {
+        return Response.error();
       }
-      return netRes;
     }
 
     // Network-first for same-origin app files so updates arrive automatically
